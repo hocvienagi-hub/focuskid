@@ -39,6 +39,23 @@ Nguyên tắc:
 const SAFETY_REGEX =
   /(tự\s*tử|tự\s*sát|tự\s*làm\s*hại|muốn\s*chết|không\s*muốn\s*sống|bị\s*bắt\s*nạt|bị\s*đánh|bị\s*đe\s*doạ|bị\s*dọa)/i;
 
+const sleep = (ms: number) => new Promise((r) => setTimeout(r, ms));
+
+/** Gọi Gemini, tự thử lại khi máy chủ Google quá tải tạm thời (503/UNAVAILABLE) hoặc 500. */
+async function generateWithRetry(ai: GoogleGenAI, req: Parameters<GoogleGenAI['models']['generateContent']>[0]) {
+  const waits = [1200, 2500];
+  for (let attempt = 0; ; attempt++) {
+    try {
+      return await ai.models.generateContent(req);
+    } catch (err) {
+      const msg = err instanceof Error ? err.message : String(err);
+      const transient = /UNAVAILABLE|503|overloaded|high demand|INTERNAL|500/i.test(msg);
+      if (!transient || attempt >= waits.length) throw err;
+      await sleep(waits[attempt]);
+    }
+  }
+}
+
 export function getGeminiClient(): GoogleGenAI | null {
   const apiKey = process.env.GEMINI_API_KEY?.trim();
   if (!apiKey || apiKey === 'MY_GEMINI_API_KEY') return null;
@@ -66,6 +83,9 @@ function mapError(err: unknown): ApiResult {
   console.error('FocusKid AI error:', msg);
   if (/API_KEY_INVALID|PERMISSION_DENIED|403/.test(msg)) {
     return reply(403, { error: 'Khoá Gemini chưa hợp lệ. Vui lòng kiểm tra biến môi trường GEMINI_API_KEY trên máy chủ.', code: 'API_KEY_INVALID' });
+  }
+  if (/UNAVAILABLE|503|overloaded|high demand/i.test(msg)) {
+    return reply(503, { error: 'Cú Focus đang có rất nhiều bạn hỏi cùng lúc. Bạn đợi khoảng 1 phút rồi gửi lại nhé.', code: 'BUSY' });
   }
   if (/RESOURCE_EXHAUSTED|429/.test(msg)) {
     return reply(429, { error: 'Cú Focus đang bận quá, bạn thử lại sau ít phút nhé.', code: 'RATE_LIMIT' });
@@ -112,7 +132,7 @@ export async function handleCoach(raw: unknown): Promise<ApiResult> {
       ]
         .filter(Boolean)
         .join('\n');
-      const res = await ai.models.generateContent({
+      const res = await generateWithRetry(ai, {
         model: GEMINI_MODEL,
         contents: prompt,
         config: {
@@ -174,7 +194,7 @@ export async function handleCoach(raw: unknown): Promise<ApiResult> {
     const prompt = [persona, context ? `Số liệu tuần này: ${context}` : '', transcript ? `Hội thoại trước:\n${transcript}` : '', `Tin nhắn mới: ${message}`]
       .filter(Boolean)
       .join('\n\n');
-    const res = await ai.models.generateContent({
+    const res = await generateWithRetry(ai, {
       model: GEMINI_MODEL,
       contents: prompt,
       config: {
